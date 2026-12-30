@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -166,6 +167,56 @@ async def predict_upload(
         weight_kg=weight_kg,
         engine=selected_engine,
     )
+
+
+@app.post("/api/predict/realtime")
+async def predict_realtime(
+    file: UploadFile = File(...),
+    plant_type: str = Query(default="Tomat"),
+    weight_kg: float = Query(default=1.0, gt=0),
+    engine: EngineType = Query(default="yolo"),
+) -> dict[str, Any]:
+    """Fast in-memory prediction for live webcam stream without saving every frame to disk/DB."""
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Frame gambar kosong.")
+
+    mime_type = (file.content_type or "image/jpeg").split(";")[0].strip().lower()
+    clean_plant_type = plant_type.strip() or "Tomat"
+    safe_weight = max(0.01, float(weight_kg))
+
+    t0 = time.perf_counter()
+    try:
+        if engine == "yolo":
+            analysis, model_used = analyze_with_local_yolo(
+                image_bytes=image_bytes,
+                plant_type=clean_plant_type,
+            )
+        else:
+            analysis, model_used = analyze_plant_image(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                plant_type=clean_plant_type,
+                weight_kg=safe_weight,
+            )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Gagal menganalisis frame ({engine}): {exc}"
+        ) from exc
+
+    inference_ms = round((time.perf_counter() - t0) * 1000, 1)
+    price_info = calculate_price_estimate(analysis.quality_grade, safe_weight)
+    return {
+        "model_used": model_used,
+        "plant_type": clean_plant_type,
+        "weight_kg": safe_weight,
+        "inference_ms": inference_ms,
+        **analysis.model_dump(),
+        **price_info,
+        "ai_disclaimer": AI_DISCLAIMER_ID,
+    }
 
 
 @app.post("/api/esp32/upload")

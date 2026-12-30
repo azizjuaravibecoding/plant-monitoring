@@ -189,17 +189,40 @@
         </div>
 
         <div style="margin-bottom:14px;">
-          <video id="webcamVideo" autoplay playsinline muted style="width:100%; max-height:220px; background:#0f172a; border-radius:10px; border:1px solid var(--card-border); display:none; object-fit:cover;"></video>
+          <div id="videoWrapper" style="position:relative; width:100%; display:none; border-radius:10px; overflow:hidden; border:1px solid var(--card-border); background:#0f172a;">
+            <video id="webcamVideo" autoplay playsinline muted style="width:100%; max-height:260px; display:block; object-fit:cover;"></video>
+            <canvas id="overlayCanvas" style="position:absolute; inset:0; width:100%; height:100%; pointer-events:none;"></canvas>
+          </div>
           <canvas id="webcamCanvas" style="display:none;"></canvas>
+
+          <div id="realtimeHud" style="display:none; margin-top:10px; padding:10px 12px; border-radius:10px; background:#0f172a; border:1px solid #047857; font-size:0.84rem;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <strong>⚡ Prediksi Real-Time (MediaPipe + YOLO)</strong>
+              <span id="rtLatency" class="muted" style="font-size:0.75rem;">-</span>
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:8px;">
+              <div><span class="muted" style="font-size:0.72rem;">Kesehatan</span><div id="rtHealth" style="font-weight:700;">-</div></div>
+              <div><span class="muted" style="font-size:0.72rem;">Skor</span><div id="rtScore" style="font-weight:700;">-/100</div></div>
+              <div><span class="muted" style="font-size:0.72rem;">Perkembangan</span><div id="rtStage" style="font-weight:700;">-</div></div>
+            </div>
+            <div id="rtSummary" class="muted" style="font-size:0.76rem; margin-top:6px;">Menunggu frame...</div>
+          </div>
+
           <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
             <button class="btn" id="startCamBtn" type="button" style="margin-top:0;">Nyalakan Kamera Laptop</button>
-            <button class="btn" id="captureBtn" type="button" disabled style="margin-top:0; background:#38bdf8; color:#082f49;">Ambil & Analisis Foto</button>
+            <button class="btn" id="captureBtn" type="button" disabled style="margin-top:0; background:#38bdf8; color:#082f49;">Simpan &amp; Analisis Foto</button>
             <button class="btn" id="stopCamBtn" type="button" disabled style="margin-top:0; background:#475569; color:#f8fafc;">Matikan</button>
           </div>
-          <label style="display:inline-flex; align-items:center; gap:6px; margin-top:10px; font-size:0.84rem; color:var(--muted); cursor:pointer;">
-            <input type="checkbox" id="autoCaptureChk" disabled />
-            Auto-ambil & analisis tiap 30 detik
-          </label>
+          <div style="display:flex; flex-wrap:wrap; gap:14px; margin-top:10px;">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.84rem; color:#6ee7b7; cursor:pointer; font-weight:600;">
+              <input type="checkbox" id="realtimeChk" disabled />
+              Mode Real-Time (MediaPipe + YOLO)
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.84rem; color:var(--muted); cursor:pointer;">
+              <input type="checkbox" id="autoCaptureChk" disabled />
+              Auto-simpan riwayat tiap 30 detik
+            </label>
+          </div>
         </div>
 
         <hr style="border:none; border-top:1px solid var(--card-border); margin:14px 0;" />
@@ -245,14 +268,177 @@
     const uploadBtn = document.getElementById("uploadBtn");
     const uploadStatus = document.getElementById("uploadStatus");
 
+    const videoWrapper = document.getElementById("videoWrapper");
     const webcamVideo = document.getElementById("webcamVideo");
+    const overlayCanvas = document.getElementById("overlayCanvas");
     const webcamCanvas = document.getElementById("webcamCanvas");
     const startCamBtn = document.getElementById("startCamBtn");
     const captureBtn = document.getElementById("captureBtn");
     const stopCamBtn = document.getElementById("stopCamBtn");
+    const realtimeChk = document.getElementById("realtimeChk");
     const autoCaptureChk = document.getElementById("autoCaptureChk");
+    const realtimeHud = document.getElementById("realtimeHud");
+    const rtHealth = document.getElementById("rtHealth");
+    const rtScore = document.getElementById("rtScore");
+    const rtStage = document.getElementById("rtStage");
+    const rtLatency = document.getElementById("rtLatency");
+    const rtSummary = document.getElementById("rtSummary");
+
     let mediaStream = null;
     let autoTimer = null;
+    let rtLoopActive = false;
+    let rtInFlight = false;
+    let rtTimer = null;
+    let mpDetector = null;
+    let mpLoading = false;
+    let mpRafId = null;
+    let lastPlantResult = null;
+    let lastMpDetections = [];
+
+    async function initMediaPipe() {
+      if (mpDetector || mpLoading) return mpDetector;
+      mpLoading = true;
+      try {
+        const vision = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm");
+        const fileset = await vision.FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+        );
+        mpDetector = await vision.ObjectDetector.createFromOptions(fileset, {
+          baseOptions: {
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite",
+            delegate: "GPU"
+          },
+          scoreThreshold: 0.35,
+          runningMode: "VIDEO"
+        });
+      } catch (err) {
+        console.warn("MediaPipe CDN tidak tersedia, lanjut dengan overlay YOLO:", err);
+      } finally {
+        mpLoading = false;
+      }
+      return mpDetector;
+    }
+
+    function drawOverlay() {
+      if (!rtLoopActive || !webcamVideo.videoWidth) return;
+      const w = webcamVideo.videoWidth;
+      const h = webcamVideo.videoHeight;
+      if (overlayCanvas.width !== w || overlayCanvas.height !== h) {
+        overlayCanvas.width = w;
+        overlayCanvas.height = h;
+      }
+      const ctx = overlayCanvas.getContext("2d");
+      ctx.clearRect(0, 0, w, h);
+
+      if (mpDetector && webcamVideo.readyState >= 2) {
+        try {
+          const mpRes = mpDetector.detectForVideo(webcamVideo, performance.now());
+          lastMpDetections = mpRes.detections || [];
+        } catch {}
+      }
+
+      // Gambar bounding box dari MediaPipe
+      for (const det of lastMpDetections) {
+        const bb = det.boundingBox;
+        if (!bb) continue;
+        const cat = det.categories?.[0];
+        const label = cat ? `${cat.categoryName} ${(cat.score * 100).toFixed(0)}%` : "Objek";
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(bb.originX, bb.originY, bb.width, bb.height);
+        ctx.fillStyle = "rgba(15, 23, 42, 0.8)";
+        ctx.fillRect(bb.originX, Math.max(0, bb.originY - 22), Math.max(110, label.length * 8), 20);
+        ctx.fillStyle = "#38bdf8";
+        ctx.font = "bold 12px sans-serif";
+        ctx.fillText(label, bb.originX + 5, Math.max(14, bb.originY - 7));
+      }
+
+      // Gambar HUD Kesehatan & Perkembangan dari YOLO (.pt)
+      if (lastPlantResult) {
+        const color = lastPlantResult.leaf_quality === "sehat" ? "#22c55e"
+          : lastPlantResult.leaf_quality === "peringatan_ringan" ? "#eab308" : "#ef4444";
+        ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
+        ctx.fillRect(10, 10, Math.min(w - 20, 310), 66);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(10, 10, Math.min(w - 20, 310), 66);
+        ctx.fillStyle = color;
+        ctx.font = "bold 13px sans-serif";
+        ctx.fillText(
+          `Kesehatan: ${lastPlantResult.leaf_quality.replace("_", " ").toUpperCase()} (${lastPlantResult.leaf_health_score}/100)`,
+          18, 32
+        );
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "12px sans-serif";
+        ctx.fillText(
+          `Fase: ${lastPlantResult.growth_stage.replace("_", " ")} (${lastPlantResult.growth_progress_percent}%)`,
+          18, 52
+        );
+        ctx.fillStyle = "#94a3b8";
+        ctx.fillText(`Grade: ${lastPlantResult.quality_grade} • ${lastPlantResult.inference_ms} ms`, 18, 68);
+      }
+
+      mpRafId = requestAnimationFrame(drawOverlay);
+    }
+
+    async function runRealtimeStep() {
+      if (!rtLoopActive || rtInFlight || !mediaStream || !webcamVideo.videoWidth) return;
+      rtInFlight = true;
+      try {
+        webcamCanvas.width = webcamVideo.videoWidth;
+        webcamCanvas.height = webcamVideo.videoHeight;
+        webcamCanvas.getContext("2d").drawImage(webcamVideo, 0, 0);
+        const blob = await new Promise(resolve => webcamCanvas.toBlob(resolve, "image/jpeg", 0.8));
+        const plantType = encodeURIComponent((plantTypeInput.value || "Tomat").trim());
+        const weightKg = Math.max(0.05, parseFloat(weightInput.value) || 1.0);
+        const engine = engineSelect.value || "yolo";
+
+        const formData = new FormData();
+        formData.append("file", blob, "rt_frame.jpg");
+        const res = await fetch(
+          `/api/predict/realtime?plant_type=${plantType}&weight_kg=${weightKg}&engine=${encodeURIComponent(engine)}`,
+          { method: "POST", body: formData }
+        );
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Gagal");
+
+        lastPlantResult = data;
+        rtHealth.textContent = `${data.leaf_quality.replace("_", " ").toUpperCase()} (${data.quality_grade})`;
+        rtHealth.style.color = data.leaf_quality === "sehat" ? "#86efac"
+          : data.leaf_quality === "peringatan_ringan" ? "#fde047" : "#fca5a5";
+        rtScore.textContent = `${data.leaf_health_score}/100`;
+        rtStage.textContent = `${data.growth_stage.replace("_", " ")} (${data.growth_progress_percent}%)`;
+        rtLatency.textContent = `${data.inference_ms} ms • ${data.model_used}`;
+        rtSummary.textContent = data.summary_id;
+      } catch (err) {
+        rtSummary.textContent = "Error real-time: " + err.message;
+      } finally {
+        rtInFlight = false;
+      }
+    }
+
+    function startRealtimeLoop() {
+      if (rtLoopActive) return;
+      if (engineSelect.value !== "yolo") {
+        engineSelect.value = "yolo";
+      }
+      rtLoopActive = true;
+      realtimeHud.style.display = "block";
+      initMediaPipe();
+      mpRafId = requestAnimationFrame(drawOverlay);
+      runRealtimeStep();
+      rtTimer = setInterval(runRealtimeStep, 1000);
+    }
+
+    function stopRealtimeLoop() {
+      rtLoopActive = false;
+      if (rtTimer) { clearInterval(rtTimer); rtTimer = null; }
+      if (mpRafId) { cancelAnimationFrame(mpRafId); mpRafId = null; }
+      const ctx = overlayCanvas.getContext("2d");
+      ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      realtimeHud.style.display = "none";
+      lastMpDetections = [];
+    }
 
     async function sendImageBlob(blob, filename, source) {
       const plantType = encodeURIComponent((plantTypeInput.value || "Tomat").trim());
@@ -277,18 +463,22 @@
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
         webcamVideo.srcObject = mediaStream;
-        webcamVideo.style.display = "block";
+        videoWrapper.style.display = "block";
         captureBtn.disabled = false;
         stopCamBtn.disabled = false;
+        realtimeChk.disabled = false;
         autoCaptureChk.disabled = false;
         startCamBtn.disabled = true;
-        uploadStatus.textContent = "Kamera laptop aktif. Arahkan ke tanaman lalu klik Ambil & Analisis Foto.";
+        uploadStatus.textContent = "Kamera laptop aktif. Aktifkan Mode Real-Time atau klik Simpan & Analisis Foto.";
       } catch (err) {
         uploadStatus.textContent = "Gagal mengakses kamera laptop: " + err.message;
       }
     });
 
     function stopWebcam() {
+      stopRealtimeLoop();
+      realtimeChk.checked = false;
+      realtimeChk.disabled = true;
       if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
       autoCaptureChk.checked = false;
       autoCaptureChk.disabled = true;
@@ -297,11 +487,19 @@
         mediaStream = null;
       }
       webcamVideo.srcObject = null;
-      webcamVideo.style.display = "none";
+      videoWrapper.style.display = "none";
       captureBtn.disabled = true;
       stopCamBtn.disabled = true;
       startCamBtn.disabled = false;
     }
+
+    realtimeChk.addEventListener("change", () => {
+      if (realtimeChk.checked) {
+        startRealtimeLoop();
+      } else {
+        stopRealtimeLoop();
+      }
+    });
 
     stopCamBtn.addEventListener("click", stopWebcam);
 
